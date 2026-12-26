@@ -15,57 +15,253 @@
 /* Implement all marked TODO regions. Provided functions and signatures are fixed. */
 int queue_init(Queue *q,size_t capacity){
 /* STUDENT_BEGIN queue_init */
-    /* TODO: implement queue_init. See lab.h and README.md. */
-    (void)q; (void)capacity; return -1;
+    if (!q || capacity == 0) {
+        return -1;
+    }
+    memset(q, 0, sizeof *q);
+    q->capacity = capacity;
+    q->items[0] = calloc(capacity, sizeof(Record));
+    q->items[1] = calloc(capacity, sizeof(Record));
+    if (!q->items[0] || !q->items[1]) {
+        free(q->items[0]);
+        free(q->items[1]);
+        q->items[0] = NULL;
+        q->items[1] = NULL;
+        return -1;
+    }
+    if (pthread_mutex_init(&q->lock, NULL) != 0) {
+        free(q->items[0]);
+        free(q->items[1]);
+        q->items[0] = NULL;
+        q->items[1] = NULL;
+        return -1;
+    }
+    if (pthread_cond_init(&q->not_empty, NULL) != 0) {
+        pthread_mutex_destroy(&q->lock);
+        free(q->items[0]);
+        free(q->items[1]);
+        q->items[0] = NULL;
+        q->items[1] = NULL;
+        return -1;
+    }
+    if (pthread_cond_init(&q->not_full, NULL) != 0) {
+        pthread_cond_destroy(&q->not_empty);
+        pthread_mutex_destroy(&q->lock);
+        free(q->items[0]);
+        free(q->items[1]);
+        q->items[0] = NULL;
+        q->items[1] = NULL;
+        return -1;
+    }
+    return 0;
 /* STUDENT_END queue_init */
 }
 int queue_push(Queue *q,const Record *r){
 /* STUDENT_BEGIN queue_push */
-    /* TODO: implement queue_push. See lab.h and README.md. */
-    (void)q; (void)r; return 0;
+    if (!q || !r) {
+        return 0;
+    }
+    pthread_mutex_lock(&q->lock);
+    while (!q->closed && q->count == q->capacity) {
+        pthread_cond_wait(&q->not_full, &q->lock);
+    }
+    if (q->closed) {
+        pthread_mutex_unlock(&q->lock);
+        return 0;
+    }
+    int lane = (strcmp(r->severity, "ERROR") == 0 || strcmp(r->severity, "WARN") == 0) ? 1 : 0;
+    size_t tail = (q->head[lane] + q->lane_count[lane]) % q->capacity;
+    q->items[lane][tail] = *r;
+    q->lane_count[lane]++;
+    q->count++;
+    q->accepted++;
+    if (q->count > q->peak) {
+        q->peak = q->count;
+    }
+    pthread_cond_signal(&q->not_empty);
+    pthread_mutex_unlock(&q->lock);
+    return 1;
 /* STUDENT_END queue_push */
 }
 int queue_pop(Queue *q,Record *r){
 /* STUDENT_BEGIN queue_pop */
-    /* TODO: implement queue_pop. See lab.h and README.md. */
-    (void)q; (void)r; return 0;
+    if (!q || !r) {
+        return 0;
+    }
+    pthread_mutex_lock(&q->lock);
+    while (!q->closed && q->count == 0) {
+        pthread_cond_wait(&q->not_empty, &q->lock);
+    }
+    if (q->count == 0) {
+        pthread_mutex_unlock(&q->lock);
+        return 0;
+    }
+    int lane;
+    if (q->lane_count[1] > 0 && q->lane_count[0] > 0) {
+        if (q->high_streak < HIGH_BURST) {
+            lane = 1;
+            q->high_streak++;
+        } else {
+            lane = 0;
+            q->high_streak = 0;
+        }
+    } else if (q->lane_count[1] > 0) {
+        lane = 1;
+        q->high_streak = 0;
+    } else {
+        lane = 0;
+        q->high_streak = 0;
+    }
+    *r = q->items[lane][q->head[lane]];
+    q->head[lane] = (q->head[lane] + 1) % q->capacity;
+    q->lane_count[lane]--;
+    q->count--;
+    pthread_cond_signal(&q->not_full);
+    pthread_mutex_unlock(&q->lock);
+    return 1;
 /* STUDENT_END queue_pop */
 }
 void queue_close(Queue *q){
 /* STUDENT_BEGIN queue_close */
-    /* TODO: implement queue_close. See lab.h and README.md. */
-    (void)q;
+    if (!q) {
+        return;
+    }
+    pthread_mutex_lock(&q->lock);
+    q->closed = 1;
+    pthread_cond_broadcast(&q->not_empty);
+    pthread_cond_broadcast(&q->not_full);
+    pthread_mutex_unlock(&q->lock);
 /* STUDENT_END queue_close */
 }
 void queue_destroy(Queue *q){
 /* STUDENT_BEGIN queue_destroy */
-    /* TODO: implement queue_destroy. See lab.h and README.md. */
-    (void)q;
+    if (!q) {
+        return;
+    }
+    free(q->items[0]);
+    free(q->items[1]);
+    q->items[0] = NULL;
+    q->items[1] = NULL;
+    pthread_cond_destroy(&q->not_full);
+    pthread_cond_destroy(&q->not_empty);
+    pthread_mutex_destroy(&q->lock);
 /* STUDENT_END queue_destroy */
 }
 int engine_init(Engine *e,Clock clock,void *arg){
 /* STUDENT_BEGIN engine_init */
-    /* TODO: implement engine_init. See lab.h and README.md. */
-    (void)e; (void)clock; (void)arg; return -1;
+    if (!e) {
+        return -1;
+    }
+    memset(e, 0, sizeof *e);
+    e->clock = (clock != NULL) ? clock : monotonic_ns;
+    e->clock_arg = arg;
+    e->audit = NULL;
+    for (int i = 0; i < MAX_SERVERS; i++) {
+        if (pthread_mutex_init(&e->lock[i], NULL) != 0) {
+            for (int j = 0; j < i; j++) {
+                pthread_mutex_destroy(&e->lock[j]);
+            }
+            return -1;
+        }
+    }
+    return 0;
 /* STUDENT_END engine_init */
 }
 /* Caller holds the corresponding server lock. */
 static int rule_update(Rule *r,unsigned k,int64_t t){
 /* STUDENT_BEGIN rule_update */
-    /* TODO: implement rule_update. See lab.h and README.md. */
-    (void)r; (void)k; (void)t; return 0;
+    if (!r || k == 0 || k > 5) {
+        return 0;
+    }
+    unsigned keep = 0;
+    for (unsigned i = 0; i < r->count; i++) {
+        if (t - r->recent[i] < 10 * NS) {
+            r->recent[keep++] = r->recent[i];
+        }
+    }
+    if (keep == k) {
+        for (unsigned i = 1; i < keep; i++) {
+            r->recent[i - 1] = r->recent[i];
+        }
+        keep = k - 1;
+    }
+    r->recent[keep++] = t;
+    r->count = keep;
+    if (r->count < k) {
+        return 0;
+    }
+    if (!r->has_alert || (t - r->last_alert >= 60 * NS)) {
+        r->has_alert = 1;
+        r->last_alert = t;
+        r->alerts++;
+        return 1;
+    }
+    r->suppressed++;
+    return 0;
 /* STUDENT_END rule_update */
 }
 void engine_process(Engine *e,const Record *r){
 /* STUDENT_BEGIN engine_process */
-    /* TODO: implement engine_process. See lab.h and README.md. */
-    (void)e; (void)r; (void)rule_update;
+    if (!e || !r || r->server < 1 || r->server > MAX_SERVERS) {
+        return;
+    }
+    int idx = r->server - 1;
+    int is_error = (strcmp(r->severity, "ERROR") == 0);
+    int is_warn = (strcmp(r->severity, "WARN") == 0);
+    int is_login_fail = (is_warn &&
+                         strcmp(r->service, "auth") == 0 &&
+                         strcmp(r->message, "Login failed") == 0);
+
+    int fire_alert = 0;
+    Alert alert = {0};
+
+    pthread_mutex_lock(&e->lock[idx]);
+    e->server[idx].total++;
+    if (is_error) {
+        e->server[idx].errors++;
+        int64_t t = e->clock(e->clock_arg);
+        if (rule_update(&e->server[idx].rules[0], 5, t)) {
+            fire_alert = 1;
+            alert.server = r->server;
+            alert.rule = 0;
+            alert.time_ns = t;
+        }
+    } else if (is_warn) {
+        e->server[idx].warns++;
+        if (is_login_fail) {
+            int64_t t = e->clock(e->clock_arg);
+            if (rule_update(&e->server[idx].rules[1], 3, t)) {
+                fire_alert = 1;
+                alert.server = r->server;
+                alert.rule = 1;
+                alert.time_ns = t;
+            }
+        }
+    }
+    Audit *audit = e->audit;
+    pthread_mutex_unlock(&e->lock[idx]);
+
+    if (fire_alert) {
+        if (audit != NULL) {
+            (void)audit_send(audit, &alert);
+        } else {
+            printf("ALERT server=%d rule=%s time_ns=%lld\n",
+                   alert.server,
+                   alert.rule == 0 ? "ERROR" : "LOGIN",
+                   (long long)alert.time_ns);
+            fflush(stdout);
+        }
+    }
 /* STUDENT_END engine_process */
 }
 void engine_destroy(Engine *e){
 /* STUDENT_BEGIN engine_destroy */
-    /* TODO: implement engine_destroy. See lab.h and README.md. */
-    (void)e;
+    if (!e) {
+        return;
+    }
+    for (int i = 0; i < MAX_SERVERS; i++) {
+        pthread_mutex_destroy(&e->lock[i]);
+    }
 /* STUDENT_END engine_destroy */
 }
 /* Fixed-size events are small enough for an atomic blocking pipe write.
@@ -97,8 +293,18 @@ int audit_finish(Audit *a) {
 }
 void *worker(void *p){
 /* STUDENT_BEGIN worker */
-    /* TODO: implement worker. See lab.h and README.md. */
-    (void)p; return NULL;
+    WorkerArgs *wa = p;
+    if (!wa || !wa->queue || !wa->engine) {
+        return NULL;
+    }
+    Record r;
+    while (queue_pop(wa->queue, &r)) {
+        if (wa->delay_us > 0) {
+            sleep_us(wa->delay_us);
+        }
+        engine_process(wa->engine, &r);
+    }
+    return NULL;
 /* STUDENT_END worker */
 }
 int children_spawn(Children *c,int n,int port,int records,unsigned delay,unsigned seed){
