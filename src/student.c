@@ -433,34 +433,338 @@ void *worker(void *p){
 }
 int children_spawn(Children *c,int n,int port,int records,unsigned delay,unsigned seed){
 /* STUDENT_BEGIN children_spawn */
-    /* TODO: implement children_spawn. See lab.h and README.md. */
-    (void)c; (void)n; (void)port; (void)records; (void)delay; (void)seed; return -1;
+    if (!c || n < 1 || n > MAX_SERVERS || port < 1 || port > 65535 || records < 0) {
+        return -1;
+    }
+    memset(c, 0, sizeof *c);
+    for (int i = 0; i < MAX_SERVERS; i++) {
+        c->pid[i] = -1;
+    }
+    c->n = n;
+    c->failed = 0;
+
+    char port_str[16], rec_str[32], delay_str[32], seed_str[32];
+    snprintf(port_str, sizeof port_str, "%d", port);
+    snprintf(rec_str, sizeof rec_str, "%d", records);
+    snprintf(delay_str, sizeof delay_str, "%u", delay);
+    snprintf(seed_str, sizeof seed_str, "%u", seed);
+
+    fflush(stdout);
+    fflush(stderr);
+
+    for (int i = 0; i < n; i++) {
+        char id_str[16];
+        snprintf(id_str, sizeof id_str, "%d", i + 1);
+        pid_t pid = fork();
+        if (pid < 0) {
+            c->n = i;
+            children_stop(c);
+            children_join(c);
+            c->failed = 1;
+            return -1;
+        }
+        if (pid == 0) {
+            struct sigaction sa;
+            memset(&sa, 0, sizeof sa);
+            sa.sa_handler = SIG_DFL;
+            sigemptyset(&sa.sa_mask);
+            sigaction(SIGINT, &sa, NULL);
+            sigaction(SIGTERM, &sa, NULL);
+            sigaction(SIGPIPE, &sa, NULL);
+
+            sigset_t empty;
+            sigemptyset(&empty);
+            sigprocmask(SIG_SETMASK, &empty, NULL);
+
+            char *argv[] = {"./bin/loggen", port_str, id_str, rec_str, delay_str, seed_str, NULL};
+            execv("./bin/loggen", argv);
+            _exit(127);
+        }
+        c->pid[i] = pid;
+    }
+    return 0;
 /* STUDENT_END children_spawn */
 }
 void children_poll(Children *c){
 /* STUDENT_BEGIN children_poll */
-    /* TODO: implement children_poll. See lab.h and README.md. */
-    (void)c;
+    if (!c) {
+        return;
+    }
+    int n = c->n;
+    if (n < 0) n = 0;
+    if (n > MAX_SERVERS) n = MAX_SERVERS;
+    for (int i = 0; i < n; i++) {
+        if (c->pid[i] <= 0) {
+            continue;
+        }
+        int status = 0;
+        pid_t w;
+        do {
+            w = waitpid(c->pid[i], &status, WNOHANG);
+        } while (w < 0 && errno == EINTR);
+        if (w == c->pid[i]) {
+            c->pid[i] = -1;
+            if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+                c->failed = 1;
+            }
+        } else if (w < 0) {
+            c->pid[i] = -1;
+            c->failed = 1;
+        }
+    }
 /* STUDENT_END children_poll */
 }
 void children_stop(Children *c){
 /* STUDENT_BEGIN children_stop */
-    /* TODO: implement children_stop. See lab.h and README.md. */
-    (void)c;
+    if (!c) {
+        return;
+    }
+    int n = c->n;
+    if (n < 0) n = 0;
+    if (n > MAX_SERVERS) n = MAX_SERVERS;
+    for (int i = 0; i < n; i++) {
+        if (c->pid[i] > 0) {
+            if (kill(c->pid[i], SIGTERM) < 0 && errno != ESRCH) {
+                c->failed = 1;
+            }
+        }
+    }
 /* STUDENT_END children_stop */
 }
 void children_join(Children *c){
 /* STUDENT_BEGIN children_join */
-    /* TODO: implement children_join. See lab.h and README.md. */
-    (void)c;
+    if (!c) {
+        return;
+    }
+    int n = c->n;
+    if (n < 0) n = 0;
+    if (n > MAX_SERVERS) n = MAX_SERVERS;
+    for (int i = 0; i < n; i++) {
+        if (c->pid[i] <= 0) {
+            continue;
+        }
+        int status = 0;
+        pid_t w;
+        do {
+            w = waitpid(c->pid[i], &status, 0);
+        } while (w < 0 && errno == EINTR);
+        c->pid[i] = -1;
+        if (w < 0 || !WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+            c->failed = 1;
+        }
+    }
 /* STUDENT_END children_join */
 }
 /* Provided callback adapter; queue_push copies the temporary input record. */
 static int on_record(void *p,const Record *r){return queue_push(p,r);}
 int run_project(int n,int workers,size_t capacity,int records,unsigned delay,unsigned seed,unsigned work_us){
 /* STUDENT_BEGIN run_project */
-    /* TODO: implement run_project. See lab.h and README.md. */
-    (void)n; (void)workers; (void)capacity; (void)records; (void)delay; (void)seed; (void)work_us; (void)on_record;
-    fprintf(stderr,"TODO: implement run_project\n"); return 1;
+    if (n < 1 || n > MAX_SERVERS || workers < 1 || capacity == 0 || records < 0) {
+        return 1;
+    }
+
+    Queue queue;
+    Engine engine;
+    Audit audit = {.fd = -1, .pid = -1, .failed = 0};
+    Children children;
+    memset(&children, 0, sizeof children);
+    for (int i = 0; i < MAX_SERVERS; i++) {
+        children.pid[i] = -1;
+    }
+    Input *in = NULL;
+    pthread_t *tids = NULL;
+    int queue_ok = 0, engine_ok = 0, audit_ok = 0;
+    int children_ok = 0, input_started = 0;
+    int workers_started = 0;
+    int interrupted = 0, failed = 0;
+    int started_loop = 0;
+    int sigmask_saved = 0, sigpipe_saved = 0;
+    sigset_t sigset, old_sigset;
+    struct sigaction sigpipe_act, old_sigpipe;
+    struct rusage ru_start;
+    memset(&ru_start, 0, sizeof ru_start);
+    int64_t start_ns = 0;
+
+    sigemptyset(&sigset);
+    sigaddset(&sigset, SIGINT);
+    sigaddset(&sigset, SIGTERM);
+    if (pthread_sigmask(SIG_BLOCK, &sigset, &old_sigset) != 0) {
+        return 1;
+    }
+    sigmask_saved = 1;
+
+    memset(&sigpipe_act, 0, sizeof sigpipe_act);
+    sigpipe_act.sa_handler = SIG_IGN;
+    sigemptyset(&sigpipe_act.sa_mask);
+    if (sigaction(SIGPIPE, &sigpipe_act, &old_sigpipe) != 0) {
+        failed = 1;
+        goto cleanup;
+    }
+    sigpipe_saved = 1;
+
+    if (queue_init(&queue, capacity) != 0) {
+        failed = 1;
+        goto cleanup;
+    }
+    queue_ok = 1;
+
+    if (engine_init(&engine, NULL, NULL) != 0) {
+        failed = 1;
+        goto cleanup;
+    }
+    engine_ok = 1;
+
+    if (audit_start(&audit) != 0) {
+        failed = 1;
+        goto cleanup;
+    }
+    audit_ok = 1;
+    engine.audit = &audit;
+
+    int port = 0;
+    in = input_open(n, &port);
+    if (!in) {
+        failed = 1;
+        goto cleanup;
+    }
+
+    tids = calloc((size_t)workers, sizeof *tids);
+    if (!tids) {
+        failed = 1;
+        goto cleanup;
+    }
+
+    getrusage(RUSAGE_SELF, &ru_start);
+    start_ns = monotonic_ns(NULL);
+
+    if (children_spawn(&children, n, port, records, delay, seed) != 0) {
+        failed = 1;
+        goto cleanup;
+    }
+    children_ok = 1;
+
+    WorkerArgs wa = { .queue = &queue, .engine = &engine, .delay_us = work_us };
+    for (int i = 0; i < workers; i++) {
+        if (pthread_create(&tids[i], NULL, worker, &wa) != 0) {
+            failed = 1;
+            goto cleanup;
+        }
+        workers_started++;
+    }
+
+    if (input_start(in, on_record, &queue) != 0) {
+        failed = 1;
+        goto cleanup;
+    }
+    input_started = 1;
+
+    fprintf(stderr, "READY\n");
+    fflush(stderr);
+    started_loop = 1;
+
+    for (;;) {
+        struct timespec zero = {0, 0};
+        int sig = sigtimedwait(&sigset, NULL, &zero);
+        if (sig == SIGINT || sig == SIGTERM) {
+            interrupted = 1;
+            break;
+        }
+        if (sig < 0 && errno != EAGAIN && errno != EINTR) {
+            failed = 1;
+            break;
+        }
+
+        children_poll(&children);
+        if (input_failed(in) || children.failed || atomic_load(&audit.failed) != 0) {
+            failed = 1;
+            break;
+        }
+        if (input_done(in)) {
+            break;
+        }
+
+        struct timespec ts = { .tv_sec = 0, .tv_nsec = 2000000L };
+        sig = sigtimedwait(&sigset, NULL, &ts);
+        if (sig == SIGINT || sig == SIGTERM) {
+            interrupted = 1;
+            break;
+        }
+        if (sig < 0 && errno != EAGAIN && errno != EINTR) {
+            failed = 1;
+            break;
+        }
+    }
+
+cleanup:
+    if (in && (interrupted || failed || !input_started)) {
+        stop_input(in);
+    }
+    if (children_ok && (interrupted || failed)) {
+        children_stop(&children);
+    }
+    if (in && input_started) {
+        join_input(in);
+        if (input_failed(in)) {
+            failed = 1;
+        }
+    }
+    if (queue_ok) {
+        queue_close(&queue);
+    }
+    for (int i = 0; i < workers_started; i++) {
+        pthread_join(tids[i], NULL);
+    }
+    if (children_ok) {
+        children_join(&children);
+        if (!interrupted && children.failed) {
+            failed = 1;
+        }
+    }
+    if (audit_ok) {
+        if (audit_finish(&audit) != 0) {
+            failed = 1;
+        }
+    }
+    if (started_loop) {
+        int64_t end_ns = monotonic_ns(NULL);
+        struct rusage ru_end;
+        memset(&ru_end, 0, sizeof ru_end);
+        getrusage(RUSAGE_SELF, &ru_end);
+        double seconds = (double)(end_ns - start_ns) / (double)NS;
+        if (seconds <= 0.0) {
+            seconds = 1e-9;
+        }
+        double cpu_start = (double)ru_start.ru_utime.tv_sec +
+                           (double)ru_start.ru_utime.tv_usec / 1e6 +
+                           (double)ru_start.ru_stime.tv_sec +
+                           (double)ru_start.ru_stime.tv_usec / 1e6;
+        double cpu_end = (double)ru_end.ru_utime.tv_sec +
+                         (double)ru_end.ru_utime.tv_usec / 1e6 +
+                         (double)ru_end.ru_stime.tv_sec +
+                         (double)ru_end.ru_stime.tv_usec / 1e6;
+        double cpu_seconds = cpu_end - cpu_start;
+        if (cpu_seconds < 0.0) {
+            cpu_seconds = 0.0;
+        }
+        long rss_kb = ru_end.ru_maxrss;
+        print_summary(&queue, &engine, interrupted, failed, seconds, cpu_seconds, rss_kb);
+    }
+    if (in) {
+        input_free(in);
+    }
+    free(tids);
+    if (engine_ok) {
+        engine_destroy(&engine);
+    }
+    if (queue_ok) {
+        queue_destroy(&queue);
+    }
+    if (sigpipe_saved) {
+        sigaction(SIGPIPE, &old_sigpipe, NULL);
+    }
+    if (sigmask_saved) {
+        pthread_sigmask(SIG_SETMASK, &old_sigset, NULL);
+    }
+    return failed ? 1 : 0;
 /* STUDENT_END run_project */
 }
