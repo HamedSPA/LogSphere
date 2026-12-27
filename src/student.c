@@ -336,20 +336,25 @@ int audit_start(Audit *a) {
     fflush(stdout);
     fflush(stderr);
 
+    sigset_t block, old_mask;
+    sigemptyset(&block);
+    sigaddset(&block, SIGINT);
+    sigaddset(&block, SIGTERM);
+    if (pthread_sigmask(SIG_BLOCK, &block, &old_mask) != 0) {
+        close(pfd[0]);
+        close(pfd[1]);
+        return -1;
+    }
+
     pid_t pid = fork();
     if (pid < 0) {
+        pthread_sigmask(SIG_SETMASK, &old_mask, NULL);
         close(pfd[0]);
         close(pfd[1]);
         return -1;
     }
     if (pid == 0) {
         close(pfd[1]);
-        sigset_t block;
-        sigemptyset(&block);
-        sigaddset(&block, SIGINT);
-        sigaddset(&block, SIGTERM);
-        sigprocmask(SIG_BLOCK, &block, NULL);
-
         int rc = audit_read_loop(pfd[0]);
         close(pfd[0]);
         fflush(stdout);
@@ -357,6 +362,7 @@ int audit_start(Audit *a) {
         _exit(rc ? 1 : 0);
     }
 
+    pthread_sigmask(SIG_SETMASK, &old_mask, NULL);
     close(pfd[0]);
     a->fd = pfd[1];
     a->pid = pid;
