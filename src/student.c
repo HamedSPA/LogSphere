@@ -269,26 +269,150 @@ void engine_destroy(Engine *e){
 _Static_assert(sizeof(Alert) <= PIPE_BUF, "Alert must fit in PIPE_BUF");
 static int audit_read_loop(int fd) {
 /* STUDENT_BEGIN audit_read_loop */
-    /* TODO: implement audit_read_loop. See lab.h and README.md. */
-    (void)fd; return 1;
+    if (fd < 0) {
+        return 1;
+    }
+    uint8_t buf[sizeof(Alert)];
+    size_t have = 0;
+    for (;;) {
+        ssize_t n = read(fd, buf + have, sizeof(Alert) - have);
+        if (n < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            return 1;
+        }
+        if (n == 0) {
+            return (have != 0) ? 1 : 0;
+        }
+        have += (size_t)n;
+        if (have == sizeof(Alert)) {
+            Alert ev;
+            memcpy(&ev, buf, sizeof ev);
+            have = 0;
+            if (ev.server < 1 || ev.server > MAX_SERVERS ||
+                (ev.rule != 0 && ev.rule != 1) || ev.time_ns < 0) {
+                return 1;
+            }
+            if (printf("ALERT server=%d rule=%s time_ns=%lld\n",
+                       ev.server,
+                       ev.rule == 0 ? "ERROR" : "LOGIN",
+                       (long long)ev.time_ns) < 0 ||
+                fflush(stdout) == EOF) {
+                return 1;
+            }
+        }
+    }
 /* STUDENT_END audit_read_loop */
 }
 int audit_start(Audit *a) {
 /* STUDENT_BEGIN audit_start */
-    /* TODO: implement audit_start. See lab.h and README.md. */
-    (void)a; (void)audit_read_loop; return -1;
+    if (!a) {
+        return -1;
+    }
+    a->fd = -1;
+    a->pid = -1;
+    atomic_init(&a->failed, 0);
+
+    struct sigaction sa;
+    memset(&sa, 0, sizeof sa);
+    sa.sa_handler = SIG_IGN;
+    sigemptyset(&sa.sa_mask);
+    if (sigaction(SIGPIPE, &sa, NULL) < 0) {
+        return -1;
+    }
+
+    int pfd[2];
+    if (pipe(pfd) < 0) {
+        return -1;
+    }
+    if (fcntl(pfd[0], F_SETFD, FD_CLOEXEC) < 0 ||
+        fcntl(pfd[1], F_SETFD, FD_CLOEXEC) < 0) {
+        close(pfd[0]);
+        close(pfd[1]);
+        return -1;
+    }
+
+    fflush(stdout);
+    fflush(stderr);
+
+    pid_t pid = fork();
+    if (pid < 0) {
+        close(pfd[0]);
+        close(pfd[1]);
+        return -1;
+    }
+    if (pid == 0) {
+        close(pfd[1]);
+        sigset_t block;
+        sigemptyset(&block);
+        sigaddset(&block, SIGINT);
+        sigaddset(&block, SIGTERM);
+        sigprocmask(SIG_BLOCK, &block, NULL);
+
+        int rc = audit_read_loop(pfd[0]);
+        close(pfd[0]);
+        fflush(stdout);
+        fflush(stderr);
+        _exit(rc ? 1 : 0);
+    }
+
+    close(pfd[0]);
+    a->fd = pfd[1];
+    a->pid = pid;
+    atomic_store(&a->failed, 0);
+    return 0;
 /* STUDENT_END audit_start */
 }
 int audit_send(Audit *a, const Alert *event) {
 /* STUDENT_BEGIN audit_send */
-    /* TODO: implement audit_send. See lab.h and README.md. */
-    (void)a; (void)event; return -1;
+    if (!a || !event || a->fd < 0) {
+        if (a) {
+            atomic_store(&a->failed, 1);
+        }
+        return -1;
+    }
+    for (;;) {
+        ssize_t n = write(a->fd, event, sizeof *event);
+        if (n == (ssize_t)sizeof *event) {
+            return 0;
+        }
+        if (n < 0 && errno == EINTR) {
+            continue;
+        }
+        atomic_store(&a->failed, 1);
+        return -1;
+    }
 /* STUDENT_END audit_send */
 }
 int audit_finish(Audit *a) {
 /* STUDENT_BEGIN audit_finish */
-    /* TODO: implement audit_finish. See lab.h and README.md. */
-    (void)a; return -1;
+    if (!a) {
+        return -1;
+    }
+    int failed = atomic_load(&a->failed) != 0;
+    if (a->fd >= 0) {
+        if (close(a->fd) < 0 && errno != EINTR) {
+            failed = 1;
+        }
+        a->fd = -1;
+    }
+    if (a->pid > 0) {
+        int status = 0;
+        pid_t w;
+        do {
+            w = waitpid(a->pid, &status, 0);
+        } while (w < 0 && errno == EINTR);
+        a->pid = -1;
+        if (w < 0 || !WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+            failed = 1;
+        }
+    }
+    if (failed) {
+        atomic_store(&a->failed, 1);
+        return -1;
+    }
+    return 0;
 /* STUDENT_END audit_finish */
 }
 void *worker(void *p){
